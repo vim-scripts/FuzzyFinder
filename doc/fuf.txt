@@ -635,6 +635,8 @@ under |g:fuf_dataDir|.
 |:FufEditDataFile| command is helpful in editing your data files. This command
 reads the data file in new unnamed buffer. Write the buffer and the data file
 will be updated.
+If some lines do not hold a valid item, they are reported and the data file
+is not updated.
 
                                                                    *fuf-cache*
 Cache ~

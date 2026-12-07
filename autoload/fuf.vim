@@ -409,13 +409,34 @@ function fuf#launch(modeName, initialPattern, partialMatching)
   redraw
 endfunction
 
-"
+" Lines that do not hold an item are dropped, so that the next save does not
+" write them back.  See s:evalDataLines().
 function fuf#loadDataFile(modeName, dataName)
   if !s:dataFileAvailable
     return []
   endif
-  let lines = l9#readFile(l9#concatPaths([g:fuf_dataDir, a:modeName, a:dataName]))
-  return map(lines, 'eval(v:val)')
+  let path = expand(l9#concatPaths([g:fuf_dataDir, a:modeName, a:dataName]))
+  " fuf#saveDataFile() in another Vim may be between deleting the data file
+  " and renaming the new one into its place.  Reading nothing then would make
+  " the next save lose all the items, so wait for the rename.
+  let lines = []
+  for attempt in range(20)
+    try
+      let lines = readfile(path)
+      break
+    catch
+      " Check for the temporary file first: the rename may complete in
+      " between.
+      let saving = !empty(glob(path . '.*.tmp', 1))
+      if !filereadable(path)
+        if !saving
+          break
+        endif
+        sleep 1m " 1 millisecond, so at most 20 ms in all.
+      endif
+    endtry
+  endfor
+  return s:evalDataLines(lines)[0]
 endfunction
 
 " 
@@ -424,7 +445,56 @@ function fuf#saveDataFile(modeName, dataName, items)
     return -1
   endif
   let lines = map(copy(a:items), 'string(v:val)')
-  return l9#writeFile(lines, l9#concatPaths([g:fuf_dataDir, a:modeName, a:dataName]))
+  let path = expand(l9#concatPaths([g:fuf_dataDir, a:modeName, a:dataName]))
+  " Other Vim instances read data files at any time, e.g. mrufile on every
+  " BufEnter.  Writing in place would let them read a file that is empty or
+  " cut in the middle of a line.  So write a file next to it and rename that
+  " over it.  rename() deletes the old file first, so readers may find no
+  " file for a moment: fuf#loadDataFile() waits for it then.
+  let tmpPath = path . '.' . getpid() . '.tmp'
+  if l9#writeFile(lines, tmpPath) != 0 || rename(tmpPath, path) != 0
+    call delete(tmpPath)
+    return -1
+  endif
+  return 0
+endfunction
+
+" Evaluates the lines of a data file.  Each line holds one item: a
+" Dictionary, as written by fuf#saveDataFile().  Empty lines are skipped.
+" Returns [items, badLnums], where badLnums are the numbers, counted from 1, of
+" the lines that do not hold an item, such as a line cut short by a write that
+" did not complete, or one mistyped in :FufEditDataFile.
+function s:evalDataLines(lines)
+  try
+    let items = map(copy(a:lines), 'eval(v:val)')
+    if empty(filter(copy(items), 'type(v:val) != type({})'))
+      return [items, []]
+    endif
+  catch
+    " map() stops at the first line that fails to evaluate.
+  endtry
+  " Going line by line is slower, so it is only done when some line is not an
+  " item.
+  let items = []
+  let badLnums = []
+  let lnum = 0
+  for line in a:lines
+    let lnum += 1
+    if empty(line)
+      continue
+    endif
+    try
+      call add(items, eval(line))
+    catch
+      call add(badLnums, lnum)
+      continue
+    endtry
+    if type(items[-1]) != type({})
+      call remove(items, -1)
+      call add(badLnums, lnum)
+    endif
+  endfor
+  return [items, badLnums]
 endfunction
 
 " 
@@ -441,7 +511,12 @@ function s:createDataBufferListener(dataFile)
 
   function listener.onWrite(lines)
     let [modeName, dataName] = split(self.dataFile, l9#getPathSeparator())
-    let items = map(filter(a:lines, '!empty(v:val)'), 'eval(v:val)')
+    let [items, badLnums] = s:evalDataLines(a:lines)
+    if !empty(badLnums)
+      call fuf#echoError('Not saved.  These lines do not hold a valid item: '
+            \ . join(badLnums, ', '))
+      return 0
+    endif
     call fuf#saveDataFile(modeName, dataName, items)
     echo "Data files updated"
     return 1
